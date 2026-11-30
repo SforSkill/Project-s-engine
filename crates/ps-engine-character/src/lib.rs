@@ -9,6 +9,7 @@
 //! See `docs/characters.md`.
 
 pub mod anim;
+pub mod clip;
 pub mod fx;
 pub mod liquid;
 pub mod mesh;

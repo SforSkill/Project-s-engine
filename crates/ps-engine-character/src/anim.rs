@@ -9,9 +9,11 @@
 //!
 //! Model space: game units, origin at the feet, x right, y up, -z forward.
 
+use super::clip::{ClipBank, KClip, Key};
 use super::rig::{self, Joint, Pose, bind, bind_dir, bind_side, frame_rot, solve_limb};
 use bevy::math::{Quat, Vec2, Vec3};
 use std::f32::consts::{PI, TAU};
+use std::sync::Arc;
 
 /// How the weapon is held.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -176,6 +178,10 @@ pub struct AnimInput {
     /// Planting or defusing.
     pub working: bool,
     pub alive: bool,
+    /// Rate at which the body turns about the vertical axis (degrees per
+    /// second, same sign as a rotation about +y). Drives the foot shuffle when
+    /// turning on the spot; 0 when unknown.
+    pub turn_rate: f32,
 }
 
 impl Default for AnimInput {
@@ -188,6 +194,7 @@ impl Default for AnimInput {
             hold: Hold::Rifle,
             working: false,
             alive: true,
+            turn_rate: 0.0,
         }
     }
 }
@@ -242,6 +249,13 @@ pub struct Animator {
     spring_v: Vec3,
     death: Option<(f32, Pose)>,
     fresh: bool,
+    bank: Option<Arc<ClipBank>>,
+    idle_t: f32,
+    air_t: f32,
+    lag: f32,
+    stepping: bool,
+    land_clip: Option<(Timed, f32)>,
+    hit_clip: Option<(Timed, f32)>,
 }
 
 impl Default for Animator {
@@ -270,6 +284,13 @@ impl Default for Animator {
             spring_v: Vec3::ZERO,
             death: None,
             fresh: true,
+            bank: None,
+            idle_t: 0.0,
+            air_t: 0.0,
+            lag: 0.0,
+            stepping: false,
+            land_clip: None,
+            hit_clip: None,
         }
     }
 }
@@ -326,9 +347,30 @@ impl Animator {
             Action::Hit { push } => {
                 self.hit = 1.0;
                 self.push = push.normalize_or_zero();
+                if let Some(c) = self.bank.as_ref().and_then(|b| b.hit.as_ref()) {
+                    let yaw = self.push.x.atan2(self.push.z);
+                    self.hit_clip = Some((Timed::new(c.duration()), yaw));
+                }
             }
-            Action::Land { strength } => self.land = self.land.max(strength.clamp(0.0, 1.0)),
+            Action::Land { strength } => {
+                self.land = self.land.max(strength.clamp(0.0, 1.0));
+                if let Some(c) = self.bank.as_ref().and_then(|b| b.land.as_ref()) {
+                    let s = strength.clamp(0.0, 1.0);
+                    self.land_clip = Some((Timed::new(c.duration() / LAND_RATE), s));
+                }
+            }
         }
+    }
+
+    /// Uses sampled clips for locomotion, landing, hits, reload, strikes and
+    /// death (see [`crate::clip`]). Without a bank the motion is procedural.
+    pub fn with_bank(mut self, bank: Arc<ClipBank>) -> Self {
+        self.bank = Some(bank);
+        self
+    }
+
+    pub fn set_bank(&mut self, bank: Option<Arc<ClipBank>>) {
+        self.bank = bank;
     }
 
     #[cfg(test)]
@@ -347,7 +389,16 @@ impl Animator {
             let from = self.death.map_or(self.pose, |d| d.1);
             let t = self.death.map_or(0.0, |d| d.0) + dt;
             self.death = Some((t, from));
-            self.pose = collapse(&from, t);
+            self.pose = match self.bank.as_ref().and_then(|b| b.death.as_ref()) {
+                Some(c) => {
+                    // The fall comes from the clip, then the body loses its
+                    // cohesion into the liquid heap.
+                    let lying = key_pose(&c.at_time(t), None, true, 0.0, [0.0; 2]);
+                    let blended = from.lerp(&lying, smoothstep(0.0, 0.15, t));
+                    collapse(&blended, (t - 0.45).max(0.0))
+                }
+                None => collapse(&from, t),
+            };
             return &self.pose;
         }
         if self.death.take().is_some() {
@@ -358,7 +409,9 @@ impl Animator {
             self.pose = target;
             self.fresh = false;
         } else {
-            self.pose = self.pose.lerp(&target, 1.0 - (-dt * 28.0).exp());
+            // Sampled clips are already smooth: follow them tightly (feet).
+            let follow = if self.bank.is_some() { 60.0 } else { 28.0 };
+            self.pose = self.pose.lerp(&target, 1.0 - (-dt * follow).exp());
         }
         // The weapon follows the (smoothed) right hand.
         let d = hold_def(self.hold);
@@ -375,6 +428,14 @@ impl Animator {
     }
 
     fn tick_timers(&mut self, dt: f32) {
+        for c in [&mut self.land_clip, &mut self.hit_clip] {
+            if let Some((x, _)) = c {
+                x.t += dt;
+                if x.t >= x.dur {
+                    *c = None;
+                }
+            }
+        }
         for t in [
             &mut self.reload,
             &mut self.switch,

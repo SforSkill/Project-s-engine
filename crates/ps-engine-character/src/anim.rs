@@ -79,7 +79,13 @@ pub fn hold_def(h: Hold) -> HoldDef {
             right: Vec3::new(3.6, -6.0, if h == Hold::Sniper { -8.0 } else { -9.0 }),
             r_dir: n(-0.25, -0.35, -0.9),
             r_palm: n(-1.0, 0.0, 0.1),
-            left: Some(Vec3::new(-3.4, 0.8, -11.5)),
+            // Palm under the fore-end (CC0 models of the game: bottom at
+            // y 1.6, centre z -12.5 rifle / -15.5 sniper, weapon space).
+            left: Some(if h == Hold::Sniper {
+                Vec3::new(-1.7, 2.3, -15.4)
+            } else {
+                Vec3::new(-1.7, 2.4, -12.4)
+            }),
             l_dir: n(0.35, 0.05, -0.94),
             l_palm: n(0.25, 1.0, 0.0),
             grip: Vec3::new(-0.6, 1.4, -1.6),
@@ -156,6 +162,8 @@ pub enum Action {
     },
     Slash,
     Throw,
+    /// Weapon inspection (first person, purely cosmetic).
+    Inspect,
     /// `push`: model-space direction the hit pushes the body to.
     Hit {
         push: Vec3,
@@ -202,6 +210,9 @@ impl Default for AnimInput {
 /// Seconds for the body to collapse.
 pub const COLLAPSE_TIME: f32 = 0.75;
 
+/// Seconds of a weapon inspection.
+pub const INSPECT_TIME: f32 = 2.2;
+
 /// Playback rate of the landing clip (the source clip is a slow recovery).
 const LAND_RATE: f32 = 1.6;
 
@@ -246,6 +257,7 @@ pub struct Animator {
     switch: Option<Timed>,
     slash: Option<Timed>,
     throw: Option<Timed>,
+    inspect: Option<Timed>,
     hold: Hold,
     prev_vel: Vec3,
     spring: Vec3,
@@ -277,6 +289,7 @@ impl Default for Animator {
             switch: None,
             slash: None,
             throw: None,
+            inspect: None,
             hold: Hold::Rifle,
             prev_vel: Vec3::ZERO,
             spring: Vec3::ZERO,
@@ -331,14 +344,26 @@ fn gait_foot(p: f32, step: f32, lift: f32) -> (f32, f32, f32) {
 impl Animator {
     pub fn trigger(&mut self, a: Action) {
         match a {
-            Action::Fire => self.fire = 1.0,
-            Action::Reload { duration } => self.reload = Some(Timed::new(duration)),
+            Action::Fire => {
+                self.fire = 1.0;
+                self.inspect = None;
+            }
+            Action::Reload { duration } => {
+                self.reload = Some(Timed::new(duration));
+                self.inspect = None;
+            }
             Action::Switch { duration } => {
                 self.switch = Some(Timed::new(duration.min(1.0)));
                 self.reload = None;
+                self.inspect = None;
             }
             Action::Slash => self.slash = Some(Timed::new(0.45)),
             Action::Throw => self.throw = Some(Timed::new(0.6)),
+            Action::Inspect => {
+                if self.reload.is_none() && self.switch.is_none() && self.hold != Hold::Empty {
+                    self.inspect = Some(Timed::new(INSPECT_TIME));
+                }
+            }
             Action::Hit { push } => {
                 self.hit = 1.0;
                 self.push = push.normalize_or_zero();
@@ -436,6 +461,7 @@ impl Animator {
             &mut self.switch,
             &mut self.slash,
             &mut self.throw,
+            &mut self.inspect,
         ] {
             if let Some(x) = t {
                 x.t += dt;
@@ -595,6 +621,14 @@ impl Animator {
             let lower = 1.0 - smoothstep(0.2, 1.0, s.s());
             w_rot *= rx(-45.0 * lower);
             w_off += Vec3::new(0.0, -5.0, 3.0) * lower;
+        }
+        if let Some(i) = self.inspect {
+            // Turn the weapon to show its left side, then the right, then back.
+            let s = i.s();
+            let out = smoothstep(0.0, 0.2, s) * (1.0 - smoothstep(0.8, 1.0, s));
+            let side = (s * TAU * 0.75).sin();
+            w_rot *= ry(-35.0 * out) * rz((50.0 * side) * out) * rx(12.0 * out);
+            w_off += Vec3::new(-3.0, 3.0, 2.0) * out;
         }
         let mut left_override: Option<(Vec3, f32)> = None;
         if let Some(r) = self.reload {
@@ -854,6 +888,29 @@ mod tests {
             ground: rig::BIND[AnkleL.i()].y,
             frames: vec![frame(0.0), frame(drop)],
         }
+    }
+
+    #[test]
+    fn inspect_turns_the_weapon_and_firing_cancels_it() {
+        let inp = AnimInput {
+            hold: Hold::Rifle,
+            ..Default::default()
+        };
+        let mut a = Animator::default();
+        for _ in 0..60 {
+            a.update(&inp, 1.0 / 60.0);
+        }
+        let rest = a.weapon.1;
+        a.trigger(Action::Inspect);
+        for _ in 0..40 {
+            a.update(&inp, 1.0 / 60.0);
+        }
+        assert!(a.weapon.1.angle_between(rest) > 0.3);
+        a.trigger(Action::Fire);
+        for _ in 0..60 {
+            a.update(&inp, 1.0 / 60.0);
+        }
+        assert!(a.weapon.1.angle_between(rest) < 0.05);
     }
 
     #[test]

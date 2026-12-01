@@ -2,6 +2,13 @@
 
 Toutes les versions de `Project-s-engine`. Format : [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versions [SemVer](https://semver.org/lang/fr/).
 
+## [0.2.0](https://github.com/SforSkill/Project-s-engine/compare/v0.1.1...v0.2.0) (2026-12-01)
+
+
+### Features
+
+* **character:** clips retargetés, rotation sur place, main d'appui et inspection ([#2](https://github.com/SforSkill/Project-s-engine/issues/2)) ([bb56a63](https://github.com/SforSkill/Project-s-engine/commit/bb56a63862b3317ce9516b2a621ffa36eeeffc95))
+
 ## [0.1.1] - 2026-11-27
 
 ### Ajouté

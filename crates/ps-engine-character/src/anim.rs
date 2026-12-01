@@ -9,9 +9,11 @@
 //!
 //! Model space: game units, origin at the feet, x right, y up, -z forward.
 
+use super::clip::{ClipBank, Key};
 use super::rig::{self, Joint, Pose, bind, bind_dir, bind_side, frame_rot, solve_limb};
 use bevy::math::{Quat, Vec2, Vec3};
 use std::f32::consts::{PI, TAU};
+use std::sync::Arc;
 
 /// How the weapon is held.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -77,7 +79,13 @@ pub fn hold_def(h: Hold) -> HoldDef {
             right: Vec3::new(3.6, -6.0, if h == Hold::Sniper { -8.0 } else { -9.0 }),
             r_dir: n(-0.25, -0.35, -0.9),
             r_palm: n(-1.0, 0.0, 0.1),
-            left: Some(Vec3::new(-3.4, 0.8, -11.5)),
+            // Palm under the fore-end (CC0 models of the game: bottom at
+            // y 1.6, centre z -12.5 rifle / -15.5 sniper, weapon space).
+            left: Some(if h == Hold::Sniper {
+                Vec3::new(-1.7, 2.3, -15.4)
+            } else {
+                Vec3::new(-1.7, 2.4, -12.4)
+            }),
             l_dir: n(0.35, 0.05, -0.94),
             l_palm: n(0.25, 1.0, 0.0),
             grip: Vec3::new(-0.6, 1.4, -1.6),
@@ -154,6 +162,8 @@ pub enum Action {
     },
     Slash,
     Throw,
+    /// Weapon inspection (first person, purely cosmetic).
+    Inspect,
     /// `push`: model-space direction the hit pushes the body to.
     Hit {
         push: Vec3,
@@ -176,6 +186,10 @@ pub struct AnimInput {
     /// Planting or defusing.
     pub working: bool,
     pub alive: bool,
+    /// Rate at which the body turns about the vertical axis (degrees per
+    /// second, same sign as a rotation about +y). Drives the foot shuffle when
+    /// turning on the spot; 0 when unknown.
+    pub turn_rate: f32,
 }
 
 impl Default for AnimInput {
@@ -188,12 +202,19 @@ impl Default for AnimInput {
             hold: Hold::Rifle,
             working: false,
             alive: true,
+            turn_rate: 0.0,
         }
     }
 }
 
 /// Seconds for the body to collapse.
 pub const COLLAPSE_TIME: f32 = 0.75;
+
+/// Seconds of a weapon inspection.
+pub const INSPECT_TIME: f32 = 2.2;
+
+/// Playback rate of the landing clip (the source clip is a slow recovery).
+const LAND_RATE: f32 = 1.6;
 
 #[derive(Clone, Copy, Debug)]
 struct Timed {
@@ -236,12 +257,16 @@ pub struct Animator {
     switch: Option<Timed>,
     slash: Option<Timed>,
     throw: Option<Timed>,
+    inspect: Option<Timed>,
     hold: Hold,
     prev_vel: Vec3,
     spring: Vec3,
     spring_v: Vec3,
     death: Option<(f32, Pose)>,
     fresh: bool,
+    bank: Option<Arc<ClipBank>>,
+    land_clip: Option<(Timed, f32)>,
+    hit_clip: Option<(Timed, f32)>,
 }
 
 impl Default for Animator {
@@ -264,12 +289,16 @@ impl Default for Animator {
             switch: None,
             slash: None,
             throw: None,
+            inspect: None,
             hold: Hold::Rifle,
             prev_vel: Vec3::ZERO,
             spring: Vec3::ZERO,
             spring_v: Vec3::ZERO,
             death: None,
             fresh: true,
+            bank: None,
+            land_clip: None,
+            hit_clip: None,
         }
     }
 }
@@ -315,20 +344,53 @@ fn gait_foot(p: f32, step: f32, lift: f32) -> (f32, f32, f32) {
 impl Animator {
     pub fn trigger(&mut self, a: Action) {
         match a {
-            Action::Fire => self.fire = 1.0,
-            Action::Reload { duration } => self.reload = Some(Timed::new(duration)),
+            Action::Fire => {
+                self.fire = 1.0;
+                self.inspect = None;
+            }
+            Action::Reload { duration } => {
+                self.reload = Some(Timed::new(duration));
+                self.inspect = None;
+            }
             Action::Switch { duration } => {
                 self.switch = Some(Timed::new(duration.min(1.0)));
                 self.reload = None;
+                self.inspect = None;
             }
             Action::Slash => self.slash = Some(Timed::new(0.45)),
             Action::Throw => self.throw = Some(Timed::new(0.6)),
+            Action::Inspect => {
+                if self.reload.is_none() && self.switch.is_none() && self.hold != Hold::Empty {
+                    self.inspect = Some(Timed::new(INSPECT_TIME));
+                }
+            }
             Action::Hit { push } => {
                 self.hit = 1.0;
                 self.push = push.normalize_or_zero();
+                if let Some(c) = self.bank.as_ref().and_then(|b| b.hit.as_ref()) {
+                    let yaw = self.push.x.atan2(self.push.z);
+                    self.hit_clip = Some((Timed::new(c.duration()), yaw));
+                }
             }
-            Action::Land { strength } => self.land = self.land.max(strength.clamp(0.0, 1.0)),
+            Action::Land { strength } => {
+                self.land = self.land.max(strength.clamp(0.0, 1.0));
+                if let Some(c) = self.bank.as_ref().and_then(|b| b.land.as_ref()) {
+                    let s = strength.clamp(0.0, 1.0);
+                    self.land_clip = Some((Timed::new(c.duration() / LAND_RATE), s));
+                }
+            }
         }
+    }
+
+    /// Uses sampled clips for locomotion, landing, hits, reload, strikes and
+    /// death (see [`crate::clip`]). Without a bank the motion is procedural.
+    pub fn with_bank(mut self, bank: Arc<ClipBank>) -> Self {
+        self.bank = Some(bank);
+        self
+    }
+
+    pub fn set_bank(&mut self, bank: Option<Arc<ClipBank>>) {
+        self.bank = bank;
     }
 
     #[cfg(test)]
@@ -347,7 +409,16 @@ impl Animator {
             let from = self.death.map_or(self.pose, |d| d.1);
             let t = self.death.map_or(0.0, |d| d.0) + dt;
             self.death = Some((t, from));
-            self.pose = collapse(&from, t);
+            self.pose = match self.bank.as_ref().and_then(|b| b.death.as_ref()) {
+                Some(c) => {
+                    // The fall comes from the clip, then the body loses its
+                    // cohesion into the liquid heap.
+                    let lying = key_pose(&c.at_time(t), true);
+                    let blended = from.lerp(&lying, smoothstep(0.0, 0.15, t));
+                    collapse(&blended, (t - 0.45).max(0.0))
+                }
+                None => collapse(&from, t),
+            };
             return &self.pose;
         }
         if self.death.take().is_some() {
@@ -358,7 +429,9 @@ impl Animator {
             self.pose = target;
             self.fresh = false;
         } else {
-            self.pose = self.pose.lerp(&target, 1.0 - (-dt * 28.0).exp());
+            // Sampled clips are already smooth: follow them tightly (feet).
+            let follow = if self.bank.is_some() { 60.0 } else { 28.0 };
+            self.pose = self.pose.lerp(&target, 1.0 - (-dt * follow).exp());
         }
         // The weapon follows the (smoothed) right hand.
         let d = hold_def(self.hold);
@@ -375,11 +448,20 @@ impl Animator {
     }
 
     fn tick_timers(&mut self, dt: f32) {
+        for c in [&mut self.land_clip, &mut self.hit_clip] {
+            if let Some((x, _)) = c {
+                x.t += dt;
+                if x.t >= x.dur {
+                    *c = None;
+                }
+            }
+        }
         for t in [
             &mut self.reload,
             &mut self.switch,
             &mut self.slash,
             &mut self.throw,
+            &mut self.inspect,
         ] {
             if let Some(x) = t {
                 x.t += dt;
@@ -428,11 +510,21 @@ impl Animator {
         // cadence cap the feet slide a little instead of over-striding.
         let step = (8.0 + self.speed * 0.07).min(26.0) * (1.0 - 0.35 * duck);
         let cadence = (self.speed / step).min(4.4 - 1.2 * duck);
+        // Turning on the spot: short shuffle steps, sideways.
+        let shuffle = smoothstep(40.0, 160.0, inp.turn_rate.abs()) * grounded * (1.0 - walk);
         if walk > 0.01 {
             self.phase = (self.phase + cadence * 0.5 * dt).fract();
+        } else if shuffle > 0.01 {
+            self.phase = (self.phase + 1.4 * dt).fract();
         }
         let p = self.phase;
-        let dir3 = Vec3::new(self.dir.x, 0.0, self.dir.y);
+        let dir3 = if shuffle > walk {
+            Vec3::new(inp.turn_rate.signum(), 0.0, 0.0)
+        } else {
+            Vec3::new(self.dir.x, 0.0, self.dir.y)
+        };
+        let leg_walk = walk.max(shuffle * 0.6);
+        let step = if shuffle > walk { 5.0 } else { step };
         let fwd_speed = (-v.z / 250.0).clamp(-1.0, 1.0);
         let side_speed = (v.x / 250.0).clamp(-1.0, 1.0);
 
@@ -499,7 +591,7 @@ impl Animator {
             base.z += if left { 3.5 * duck } else { -1.5 * duck };
             base.x += pelvis.x * 0.3;
             let leg_tuck = tuck * if left { 1.0 } else { 0.7 };
-            let mut target = base + dir3 * (along * walk) + Vec3::Y * (up * walk);
+            let mut target = base + dir3 * (along * leg_walk) + Vec3::Y * (up * leg_walk);
             target += Vec3::new(
                 0.0,
                 7.0 * leg_tuck,
@@ -529,6 +621,14 @@ impl Animator {
             let lower = 1.0 - smoothstep(0.2, 1.0, s.s());
             w_rot *= rx(-45.0 * lower);
             w_off += Vec3::new(0.0, -5.0, 3.0) * lower;
+        }
+        if let Some(i) = self.inspect {
+            // Turn the weapon to show its left side, then the right, then back.
+            let s = i.s();
+            let out = smoothstep(0.0, 0.2, s) * (1.0 - smoothstep(0.8, 1.0, s));
+            let side = (s * TAU * 0.75).sin();
+            w_rot *= ry(-35.0 * out) * rz((50.0 * side) * out) * rx(12.0 * out);
+            w_off += Vec3::new(-3.0, 3.0, 2.0) * out;
         }
         let mut left_override: Option<(Vec3, f32)> = None;
         if let Some(r) = self.reload {
@@ -610,8 +710,114 @@ impl Animator {
         solve_limb(&mut pose, ShoulderL, ElbowL, WristL, left_world, l_pole);
         let l_hand = frame_rot(bind_dir(WristL), bind_side(WristL), l_dir, l_palm);
         set_hand(&mut pose, WristL, FingersL, l_hand, l_curl);
+        self.apply_clip_overlays(&mut pose);
         pose
     }
+
+    /// Landing (legs and pelvis) and hit (torso, turned towards the push)
+    /// clips layered over the procedural pose. Arms keep the weapon.
+    fn apply_clip_overlays(&self, pose: &mut Pose) {
+        use Joint::*;
+        let Some(bank) = self.bank.as_ref() else {
+            return;
+        };
+        if let (Some((t, s)), Some(c)) = (self.land_clip, bank.land.as_ref()) {
+            let w = s * bump(t.s(), 0.0, 1.0);
+            let k = key_pose(&c.at_time(t.t * LAND_RATE), false);
+            let drop = (k.get(Pelvis).pos.y - rig::BIND[Pelvis.i()].y).min(0.0);
+            let base = *pose;
+            pose.get_mut(Pelvis).pos.y += drop * w;
+            pose.propagate(Pelvis);
+            // Re-plant the feet where they were, letting the knees bend.
+            for (hip, knee, ankle) in [(HipL, KneeL, AnkleL), (HipR, KneeR, AnkleR)] {
+                let fwd = pose.get(Pelvis).rot * Vec3::NEG_Z;
+                solve_limb(pose, hip, knee, ankle, base.get(ankle).pos, fwd);
+                pose.get_mut(ankle).rot = base.get(ankle).rot;
+            }
+            for (j, f) in [(ToeL, AnkleL), (ToeR, AnkleR)] {
+                let a = *pose.get(f);
+                pose.get_mut(j).pos = a.pos + a.rot * (bind(j) - bind(f));
+            }
+            // Arms ride along with the torso.
+            let d = pose.get(Pelvis).pos - base.get(Pelvis).pos;
+            for j in [
+                Spine, Chest, Neck, Head, ShoulderL, ElbowL, WristL, FingersL, ShoulderR, ElbowR,
+                WristR, FingersR,
+            ] {
+                pose.get_mut(j).pos = base.get(j).pos + d;
+            }
+        }
+        if let (Some((t, yaw)), Some(c)) = (self.hit_clip, bank.hit.as_ref()) {
+            let w = bump(t.s(), 0.0, 1.0) * 0.6;
+            let k = c.at_time(t.t);
+            let turn = Quat::from_rotation_y(yaw);
+            let base = *pose;
+            for (i, j) in [Spine, Chest, Neck, Head].into_iter().enumerate() {
+                // Clip rotation relative to its own pelvis, turned to the push.
+                let rel = turn * (k.rot[0].inverse() * k.rot[i + 1]) * turn.inverse();
+                let r = pose.get(j).rot;
+                pose.get_mut(j).rot = r.slerp(rel * r, w).normalize();
+            }
+            pose.propagate(Spine);
+            // Keep the hands on the weapon: shift them with the chest.
+            let d = pose.get(Chest).pos - base.get(Chest).pos;
+            for j in [
+                ShoulderL, ElbowL, WristL, FingersL, ShoulderR, ElbowR, WristR, FingersR,
+            ] {
+                pose.get_mut(j).pos = base.get(j).pos + d;
+                pose.get_mut(j).rot = base.get(j).rot;
+            }
+        }
+    }
+}
+
+/// Rebuilds a full pose from a clip key with the rig's own IK, so bone
+/// lengths (and hitboxes) never come from the source skeleton. `arms: false`
+/// leaves the arms in bind pose (callers re-solve them).
+pub fn key_pose(k: &Key, arms: bool) -> Pose {
+    use Joint::*;
+    let mut pose = Pose::bind();
+    pose.get_mut(Pelvis).pos = k.pelvis + Vec3::Y * k.lift;
+    for (i, j) in [Pelvis, Spine, Chest, Neck, Head].into_iter().enumerate() {
+        pose.get_mut(j).rot = k.rot[i];
+    }
+    for j in [ShoulderL, ShoulderR] {
+        pose.get_mut(j).rot = k.rot[2];
+    }
+    for j in [HipL, HipR] {
+        pose.get_mut(j).rot = k.rot[0];
+    }
+    pose.propagate(Pelvis);
+    let limbs = [
+        (HipL, KneeL, AnkleL, Some(ToeL)),
+        (HipR, KneeR, AnkleR, Some(ToeR)),
+        (ShoulderL, ElbowL, WristL, None),
+        (ShoulderR, ElbowR, WristR, None),
+    ];
+    for (i, (root, mid, end, toe)) in limbs.into_iter().enumerate() {
+        if i >= 2 && !arms {
+            continue;
+        }
+        let a = pose.get(root).pos;
+        let target = a + k.end[i];
+        let along = k.end[i].normalize_or(Vec3::NEG_Y);
+        let pole = k.mid[i] - along * k.mid[i].dot(along);
+        let pole = pole.normalize_or(if i < 2 { Vec3::NEG_Z } else { Vec3::Z });
+        solve_limb(&mut pose, root, mid, end, target, pole);
+        pose.get_mut(end).rot = k.end_rot[i];
+        match toe {
+            Some(t) => {
+                let e = pose.get(end).pos;
+                pose.get_mut(t).pos = e + k.end_rot[i] * (bind(t) - bind(end));
+                pose.get_mut(t).rot = k.end_rot[i];
+            }
+            None => {
+                let f = if i == 2 { FingersL } else { FingersR };
+                set_hand(&mut pose, end, f, k.end_rot[i], 20.0);
+            }
+        }
+    }
+    pose
 }
 
 /// Orients a hand and curls its fingers towards the palm.
@@ -647,6 +853,145 @@ pub fn collapse(from: &Pose, t: f32) -> Pose {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A two-frame clip built from the bind pose (pelvis dropped on frame 1).
+    fn bind_clip(name: &str, drop: f32) -> crate::clip::Clip {
+        use crate::clip::{Clip, ClipFrame, ClipLimb};
+        use Joint::*;
+        let b = Pose::bind();
+        let frame = |dy: f32| {
+            let limb = |r: Joint, m: Joint, e: Joint| {
+                let a = b.get(r).pos;
+                ClipLimb {
+                    end: (b.get(e).pos - a - Vec3::Y * dy * (r == HipL || r == HipR) as u8 as f32)
+                        .to_array(),
+                    mid: (b.get(m).pos - a + Vec3::new(0.0, 0.0, -1.0)).to_array(),
+                    rot: Quat::IDENTITY.to_array(),
+                }
+            };
+            ClipFrame {
+                p: (b.get(Pelvis).pos - Vec3::Y * dy).to_array(),
+                r: [Quat::IDENTITY.to_array(); 5],
+                l: [
+                    limb(HipL, KneeL, AnkleL),
+                    limb(HipR, KneeR, AnkleR),
+                    limb(ShoulderL, ElbowL, WristL),
+                    limb(ShoulderR, ElbowR, WristR),
+                ],
+            }
+        };
+        Clip {
+            name: name.into(),
+            fps: 10.0,
+            looped: false,
+            speed: 0.0,
+            ground: rig::BIND[AnkleL.i()].y,
+            frames: vec![frame(0.0), frame(drop)],
+        }
+    }
+
+    #[test]
+    fn inspect_turns_the_weapon_and_firing_cancels_it() {
+        let inp = AnimInput {
+            hold: Hold::Rifle,
+            ..Default::default()
+        };
+        let mut a = Animator::default();
+        for _ in 0..60 {
+            a.update(&inp, 1.0 / 60.0);
+        }
+        let rest = a.weapon.1;
+        a.trigger(Action::Inspect);
+        for _ in 0..40 {
+            a.update(&inp, 1.0 / 60.0);
+        }
+        assert!(a.weapon.1.angle_between(rest) > 0.3);
+        a.trigger(Action::Fire);
+        for _ in 0..60 {
+            a.update(&inp, 1.0 / 60.0);
+        }
+        assert!(a.weapon.1.angle_between(rest) < 0.05);
+    }
+
+    #[test]
+    fn turning_on_the_spot_moves_the_feet() {
+        let still = run(AnimInput::default(), 1.0);
+        let turn = run(
+            AnimInput {
+                turn_rate: 200.0,
+                ..AnimInput::default()
+            },
+            0.6,
+        );
+        let d = (turn.pose.get(Joint::AnkleL).pos - still.pose.get(Joint::AnkleL).pos).length()
+            + (turn.pose.get(Joint::AnkleR).pos - still.pose.get(Joint::AnkleR).pos).length();
+        assert!(d > 0.5, "feet should shuffle, moved {d}");
+        assert!(
+            turn.pose
+                .0
+                .iter()
+                .all(|x| x.pos.y > -0.5 || x.pos.y.is_nan())
+        );
+    }
+
+    #[test]
+    fn key_pose_keeps_bone_lengths() {
+        let c = crate::clip::KClip::new(&bind_clip("x", 4.0), true).unwrap();
+        for t in [0.0, 0.05, 0.1] {
+            let p = key_pose(&c.at_time(t), true);
+            for j in rig::ALL {
+                if let Some(par) = j.parent() {
+                    if matches!(
+                        j,
+                        Joint::Pelvis
+                            | Joint::FingersL
+                            | Joint::FingersR
+                            | Joint::ToeL
+                            | Joint::ToeR
+                    ) {
+                        continue;
+                    }
+                    let len = (p.get(j).pos - p.get(par).pos).length();
+                    let bind_len = (bind(j) - bind(par)).length();
+                    assert!((len - bind_len).abs() < 0.05, "{j:?} {len} vs {bind_len}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clip_overlays_stay_finite_and_feet_stay_planted() {
+        let clips = [
+            bind_clip("jump_land", 6.0),
+            bind_clip("hit_chest", 0.0),
+            bind_clip("death", 20.0),
+        ];
+        let bank = Arc::new(ClipBank::from_clips(&clips));
+        let mut a = Animator::default().with_bank(bank);
+        let inp = AnimInput::default();
+        for _ in 0..64 {
+            a.update(&inp, 1.0 / 128.0);
+        }
+        let foot = a.update(&inp, 1.0 / 128.0).get(Joint::AnkleL).pos;
+        a.trigger(Action::Land { strength: 1.0 });
+        a.trigger(Action::Hit { push: Vec3::X });
+        let mut min_pelvis = f32::MAX;
+        for _ in 0..40 {
+            let p = a.update(&inp, 1.0 / 128.0);
+            assert!(p.0.iter().all(|x| x.pos.is_finite() && x.rot.is_finite()));
+            min_pelvis = min_pelvis.min(p.get(Joint::Pelvis).pos.y);
+            assert!((p.get(Joint::AnkleL).pos - foot).length() < 1.5);
+        }
+        assert!(min_pelvis < 36.0 - 1.0, "landing should crouch the pelvis");
+        let dead = AnimInput {
+            alive: false,
+            ..inp
+        };
+        for _ in 0..200 {
+            let p = a.update(&dead, 1.0 / 128.0);
+            assert!(p.0.iter().all(|x| x.pos.is_finite()));
+        }
+    }
 
     fn run(inp: AnimInput, secs: f32) -> Animator {
         let mut a = Animator::default();
